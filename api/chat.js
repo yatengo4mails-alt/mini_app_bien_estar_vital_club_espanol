@@ -2,36 +2,13 @@ import { verifyToken, tokenConfigured } from '../lib/token.js';
 import { hit } from '../lib/limit.js';
 import { rpc } from '../lib/db.js';
 import { UUID_RE } from '../lib/auth.js';
-
-const MODELS = (process.env.GEMINI_MODELS || 'gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash-lite')
-  .split(',').map(s => s.trim()).filter(Boolean);
-const RETRY_WITH_NEXT_MODEL = [404, 429, 500, 503, 504];
-const TOTAL_BUDGET_MS = 27000; // Vercel corta a los 30 s
-
-async function callGemini(model, apiKey, prompt, timeoutMs) {
-  return fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey
-      },
-      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
-      signal: AbortSignal.timeout(timeoutMs)
-    }
-  );
-}
+import { openStream } from '../lib/llm.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    return res.status(500).json({ error: 'GEMINI_API_KEY no configurada en Vercel' });
-  }
   if (!tokenConfigured()) {
     return res.status(500).json({ error: 'TOKEN_SECRET no configurada en Vercel' });
   }
@@ -82,33 +59,35 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Mensaje demasiado largo' });
   }
 
-  const deadline = Date.now() + TOTAL_BUDGET_MS;
-  let lastStatus = 502;
-  let lastData = { error: 'Sin respuesta de Gemini' };
+  // 4) Modelo: primer fragmento rápido, respaldo en paralelo (lib/llm.js). Con stream:true el texto llega mientras se genera.
+  const abortClient = new AbortController();
+  res.on('close', () => abortClient.abort());
+  let s;
+  try {
+    s = await openStream(prompt, abortClient.signal);
+  } catch (e) {
+    console.error('[chat] sin respuesta del modelo:', e.message);
+    return res.status([429, 500, 502, 503, 504].includes(e.status) ? e.status : 502).json({ error: 'Carmen no respondió a tiempo' });
+  }
+  res.setHeader('x-model-used', s.model);
 
-  for (const model of MODELS) {
-    const remaining = deadline - Date.now();
-    if (remaining < 3000) break; // no alcanza el tiempo para otro intento
-
-    try {
-      const response = await callGemini(model, apiKey, prompt, Math.min(14000, remaining));
-      const data = await response.json();
-
-      if (response.ok) {
-        res.setHeader('x-model-used', model);
-        return res.status(200).json(data);
-      }
-
-      console.error(`[chat] ${model} -> HTTP ${response.status}`, JSON.stringify(data).slice(0, 300));
-      lastStatus = response.status;
-      lastData = data;
-      if (!RETRY_WITH_NEXT_MODEL.includes(response.status)) break; // 400/401/403: otro modelo no ayudaría
-    } catch (error) {
-      console.error(`[chat] ${model} falló:`, error.name, error.message);
-      lastStatus = 504;
-      lastData = { error: `Tiempo de espera o error de red con ${model}` };
-    }
+  if (!(body && body.stream === true)) { // modo sin streaming (compatibilidad): { text }
+    let text = s.first;
+    try { for await (const t of s.rest) text += t; } catch (e) { console.error('[chat] corte a mitad:', e.message); }
+    s.cancel();
+    return res.status(200).json({ text });
   }
 
-  return res.status(lastStatus).json(lastData);
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no' });
+  const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n');
+  try {
+    send({ t: s.first });
+    for await (const t of s.rest) send({ t });
+    send({ done: true });
+  } catch (e) {
+    console.error('[chat] corte a mitad:', e.message);
+    send({ error: true });
+  }
+  s.cancel();
+  res.end();
 }
