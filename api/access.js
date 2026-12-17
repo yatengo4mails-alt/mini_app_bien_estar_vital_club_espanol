@@ -1,33 +1,26 @@
-// Guardar como: api/access.js  (reemplaza al actual)
-// Responde si un correo tiene suscripción vigente y, si la tiene, entrega una credencial para usar a Carmen.
+// api/access.js  (reemplaza al actual)
+// POST con "Authorization: Bearer <credencial>" -> estado vigente (prueba | pagado | bloqueado) y credencial renovada (1 h).
+// Acepta credenciales vencidas hasta 30 días: se vuelve a comprobar dispositivo y suscripción en la base de datos.
 import { signToken, tokenConfigured } from '../lib/token.js';
 import { hit, clientIp } from '../lib/limit.js';
+import { rpc } from '../lib/db.js';
+import { originOk, bearer, verifyToken, UUID_RE } from '../lib/auth.js';
 
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
-  if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+  if (!originOk(req)) return res.status(403).json({ error: 'Origen no permitido' });
+  if (!tokenConfigured()) return res.status(500).json({ error: 'Servidor sin configurar' });
+  if (!hit('access:' + clientIp(req), 60, 10 * 60 * 1000)) return res.status(429).json({ error: 'ip' });
 
-  // Frena intentos masivos de adivinar correos
-  if (!hit('access:' + clientIp(req), 30, 10 * 60 * 1000)) return res.status(429).json({ error: 'Demasiados intentos' });
-
-  const email = String(req.query.email || '').trim().toLowerCase();
-  if (!/^\S+@\S+\.\S+$/.test(email) || email.length > 200) return res.status(400).json({ active: false });
-
-  const url = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key || !tokenConfigured()) return res.status(500).json({ error: 'Faltan variables de entorno' });
-
+  const c = verifyToken(bearer(req), 30 * 24 * 3600 * 1000);
+  if (!c || c.s || !UUID_RE.test(c.d || '')) return res.status(401).json({ error: 'sesion' });
   try {
-    const r = await fetch(url + '/rest/v1/subscribers?select=active_until&email=eq.' + encodeURIComponent(email), {
-      headers: { apikey: key, Authorization: 'Bearer ' + key }
-    });
-    if (!r.ok) throw new Error('Supabase ' + r.status);
-    const rows = await r.json();
-    const until = rows[0] ? Date.parse(rows[0].active_until) : 0;
-    if (!(until > Date.now())) return res.status(200).json({ active: false });
-    return res.status(200).json({ active: true, token: signToken(email) });
+    const st = (await rpc('check_session', { p_email: c.e, p_device: c.d }))[0];
+    if (!st || st.state === 'revocado') return res.status(401).json({ error: 'revocado' });
+    return res.status(200).json({ state: st.state, days_left: st.days_left, token: signToken(c.e, c.d) });
   } catch (e) {
     console.error('[access]', e.message);
-    return res.status(500).json({ error: 'No se pudo verificar' });
+    return res.status(500).json({ error: 'servidor' });
   }
 }
