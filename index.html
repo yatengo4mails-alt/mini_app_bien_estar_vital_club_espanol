@@ -108,6 +108,7 @@ details{border-bottom:1px solid var(--bd);padding:8px 0}summary{font-weight:700;
       <textarea id="q" rows="3" maxlength="600" placeholder="Escríbele a Carmen…"></textarea>
       <button id="ask" class="btn" onclick="askCarmen()">Enviar a Carmen</button>
       <div id="ans" class="pre" style="margin-top:10px"></div>
+      <p id="c-left" class="mu" style="margin:6px 0 0"></p>
     </div>
   </section>
 
@@ -502,6 +503,7 @@ async function askCarmen() {
   const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30000);
   try {
     const r = await chatFetch(prompt, ctl.signal);
+    const left = r.headers.get('x-carmen-left'); if (r.ok && left !== null) $('c-left').textContent = 'Te quedan ' + left + (left === '1' ? ' consulta' : ' consultas') + ' hoy.';
     if (r.ok && (r.headers.get('content-type') || '').includes('text/event-stream') && r.body) {
       /* respuesta en vivo: el texto aparece mientras se genera */
       const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '', acc = '', cut = false;
@@ -522,6 +524,13 @@ async function askCarmen() {
     } else {
       const raw = await r.text(); let data = null;
       try { data = JSON.parse(raw); } catch (e) {}
+      if (r.status === 429 && data && data.error === 'limite_diario') { /* límite del día: mensaje claro, no es una falla */
+        out.textContent = 'Llegaste al límite de consultas de hoy (' + data.limit + '). Carmen vuelve mañana. Mientras tanto: toma agua con regularidad, descansa y registra tus lecturas en la bitácora.' + (symp ? ' Si tienes síntomas o dolor, consulta a tu médico.' : '');
+        $('c-left').textContent = 'Consultas de hoy: 0 disponibles.'; return;
+      }
+      if (r.status === 503 && data && data.error === 'limite_global') {
+        out.textContent = 'Carmen está descansando por hoy por mucha demanda. Vuelve mañana. Mientras tanto: toma agua con regularidad, descansa y registra tus lecturas en la bitácora.' + (symp ? ' Si tienes síntomas o dolor, consulta a tu médico.' : ''); return;
+      }
       if (!r.ok || !data) { console.error('[Carmen] HTTP', r.status, raw.slice(0, 300)); throw new Error('HTTP ' + r.status); }
       const text = typeof data.text === 'string' ? data.text : (data.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
       if (!clean(text)) { console.error('[Carmen] Sin texto', data.promptFeedback || data.candidates?.[0]?.finishReason); throw new Error('SIN_TEXTO'); }
